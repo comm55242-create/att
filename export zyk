@@ -1,0 +1,149 @@
+"""
+export_device_data_to_csv.py
+Purpose: Connect to ZKTeco devices directly (bypassing SQL Server) and export attendance logs to CSV.
+"""
+
+import sys
+import csv
+import os
+import datetime
+from typing import Dict, List
+
+# Try to import ZK library
+try:
+    from zk import ZK
+except ImportError:
+    print("Missing 'pyzk' package. Install with: pip install pyzk")
+    sys.exit(1)
+
+
+
+# Try loading from config
+try:
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+    from config import DEVICES as CONFIG_DEVICES
+    if CONFIG_DEVICES:
+        DEVICES = CONFIG_DEVICES
+except:
+    pass
+
+EXPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
+if not os.path.exists(EXPORT_DIR):
+    os.makedirs(EXPORT_DIR)
+
+def export_logs_to_csv():
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    filename = f"device_attendance_{today_str}.csv"
+    filepath = os.path.join(EXPORT_DIR, filename)
+    
+    print(f"Starting Device Export to: {filepath}")
+    
+    all_records = []
+    
+    status_records = []
+    
+    for did, d in DEVICES.items():
+        ip = d.get('ip')
+        port = d.get('port', 4370)
+        alias = d.get('alias', f"Device {did}")
+        
+        print(f"\nConnecting to {alias} ({ip})...")
+        
+        zk = ZK(ip, port=port, timeout=5, password=0, force_udp=False)
+        is_online = False
+        status_msg = "Offline"
+        
+        try:
+            conn = zk.connect()
+            conn.disable_device()
+            
+            logs = conn.get_attendance()
+            print(f"  Fetched {len(logs)} records.")
+            is_online = True
+            status_msg = "Online"
+            
+            # Try to get Real Device ID from the machine itself
+            real_did = did # Default to config ID
+            try:
+                # Attempt to read 'DeviceID' system parameter
+                param_val = conn.read_sys_param('DeviceID')
+                if param_val:
+                    real_did = str(param_val).strip()
+                    if real_did != str(did):
+                        print(f"    (Device Self-ID: {real_did} | Config ID: {did}) -> Using {real_did}")
+            except Exception as e:
+                pass # Fallback to config ID
+
+            for log in logs:
+                # Structure: DeviceID, UserID, Timestamp, Status, Punch
+                # ZK library returns: uid, user_id, timestamp, status, punch
+                
+                # Handle user_id (some devices verify string vs int)
+                user_id = str(getattr(log, 'user_id', '') or getattr(log, 'userid', '') or log.uid)
+                
+                all_records.append({
+                    'DeviceID': real_did,
+                    'DeviceName': alias,
+                    'UserID': user_id,
+                    'Timestamp': log.timestamp,
+                    'Status': log.status,
+                    'Punch': log.punch
+                })
+            
+            conn.enable_device()
+            conn.disconnect()
+            print("  Disconnecting.")
+            
+        except Exception as e:
+            print(f"  [ERROR] Connection failed: {e}")
+            status_msg = f"Offline ({str(e)})"
+            
+        # Log Status
+        status_records.append({
+            'DeviceIP': ip,
+            'DeviceName': alias,
+            'Status': 'Online' if is_online else 'Offline',
+            'Ping': 'Success' if is_online else 'Fail'
+        })
+            
+    # Write to CSV
+    if all_records:
+        print(f"\nWriting {len(all_records)} records to CSV...")
+        try:
+            with open(filepath, 'w', newline='') as csvfile:
+                fieldnames = ['DeviceID', 'DeviceName', 'UserID', 'Timestamp', 'Status', 'Punch']
+                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+                
+                writer.writeheader()
+                for rec in all_records:
+                    writer.writerow(rec)
+            print(f" Success! File saved: {filepath}")
+        except Exception as e:
+            print(f"Error writing CSV: {e}")
+    else:
+        print("\n No records fetched from any device.")
+        
+    # Write Status Report
+    status_filepath = os.path.join(EXPORT_DIR, "device_status.csv")
+    try:
+        with open(status_filepath, 'w', newline='') as csvfile:
+            fieldnames = ['DeviceIP', 'DeviceName', 'Status', 'Ping']
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            for rec in status_records:
+                writer.writerow(rec)
+        print(f" Status Report saved: {status_filepath}")
+        print(f" Status Report saved: {status_filepath}")
+    except Exception as e:
+        print(f"Error writing Status CSV: {e}")
+
+    # Final Summary for CLI
+    online_count = sum(1 for r in status_records if r['Status'] == 'Online')
+    total_records = len(all_records)
+    print(f"\n=== Device Sync Summary ===")
+    print(f"Devices: {len(DEVICES)} (Online: {online_count}, Offline: {len(DEVICES) - online_count})")
+    print(f"Total Attendance Records: {total_records}")
+    print(f"===========================\n")
+
+if __name__ == "__main__":
+    export_logs_to_csv()
