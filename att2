@@ -1,0 +1,186 @@
+"""
+export_device_data_to_csv.py
+Purpose: Connect to ZKTeco devices directly  and export attendance logs to CSV.
+"""
+
+import sys
+import csv
+import os
+import datetime
+from typing import Dict, List
+
+# Try to import ZK library
+try:
+    from zk import ZK
+except ImportError:
+    print("Missing 'pyzk' package. Install with: pip install pyzk")
+    sys.exit(1)
+
+
+
+# Try loading from config
+try:
+    sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+    from config import DEVICES as CONFIG_DEVICES
+    if CONFIG_DEVICES:
+        DEVICES = CONFIG_DEVICES
+except:
+    pass
+
+EXPORT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
+if not os.path.exists(EXPORT_DIR):
+    os.makedirs(EXPORT_DIR)
+
+def load_previous_status(filepath):
+    """
+    Reads the existing status file to get the LastSuccess date for each device.
+    Returns a dict: { 'IP': 'YYYY-MM-DD' }
+    """
+    last_seen_map = {}
+    if not os.path.exists(filepath):
+        return last_seen_map
+    
+    try:
+        with open(filepath, 'r', newline='') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                ip = row.get('DeviceIP')
+                last_success = row.get('LastSuccess')
+                if ip and last_success:
+                    last_seen_map[ip] = last_success
+    except Exception as e:
+        print(f"Warning: Could not read previous status file: {e}")
+    
+    return last_seen_map
+
+def export_logs_to_csv():
+    today_str = datetime.datetime.now().strftime("%Y-%m-%d")
+    filename = f"device_attendance_{today_str}.csv"
+    filepath = os.path.join(EXPORT_DIR, filename)
+    status_filepath = os.path.join(EXPORT_DIR, "device_status.csv")
+    
+    # 1. Load History (Last Success Date)
+    history_map = load_previous_status(status_filepath)
+    
+    print(f"Starting Device Export to: {filepath}")
+    
+    all_records = []
+    status_records = []
+    
+    for did, d in DEVICES.items():
+        ip = d.get('ip')
+        port = d.get('port', 4370)
+        alias = d.get('alias', f"Device {did}")
+        
+        # PHP Pipeline Regex expects: "[..] Connecting to ALIAS (IP)"
+        print(f"[..] Connecting to {alias} ({ip})...", flush=True)
+        
+        zk = ZK(ip, port=port, timeout=30, password=0, force_udp=False)
+        is_online = False
+        last_success = history_map.get(ip, "") # Default to empty if never seen
+        days_offline = "Unknown"
+        
+        conn = None
+        try:
+            conn = zk.connect()
+            conn.disable_device()
+            
+            logs = conn.get_attendance()
+            # PHP Pipeline Regex expects: "[OK] ALIAS:"
+            print(f"[OK] {alias}: Fetched {len(logs)} records.", flush=True)
+            is_online = True
+            
+            # Update Last Success to TODAY
+            last_success = today_str
+            days_offline = 0
+            
+            for log in logs:
+                user_id = str(getattr(log, 'user_id', '') or getattr(log, 'userid', '') or log.uid)
+                all_records.append({
+                    'DeviceID': did, 'DeviceName': alias, 'UserID': user_id,
+                    'Timestamp': log.timestamp, 'Status': log.status, 'Punch': log.punch
+                })
+            
+            conn.enable_device()
+            conn.disconnect()
+            
+        except Exception as e:
+            # PHP Pipeline Regex expects: "[--] ALIAS (IP) - Unreachable"
+            print(f"[--] {alias} ({ip}) - Unreachable", flush=True)
+            # print(f"      Error: {e}", flush=True)
+            
+            # Calculate Days Offline
+            if last_success:
+                try:
+                    last_date = datetime.datetime.strptime(last_success, "%Y-%m-%d")
+                    delta = datetime.datetime.now() - last_date
+                    days_offline = delta.days
+                except:
+                    days_offline = "Error"
+            else:
+                days_offline = "Never/Unknown"
+            
+        # Log Status
+        status_records.append({
+            'DeviceIP': ip,
+            'DeviceName': alias,
+            'Status': 'Online' if is_online else 'Offline',
+            'Ping': 'Success' if is_online else 'Fail',
+            'LastSuccess': last_success,
+            'DaysOffline': days_offline
+        })
+            
+    # Write Logs to CSV
+    if all_records:
+        print(f"\nWriting {len(all_records)} records to CSV...", flush=True)
+        try:
+            with open(filepath, 'w', newline='') as csvfile:
+                fieldnames = ['DeviceID', 'DeviceName', 'UserID', 'Timestamp', 'Status', 'Punch']
+                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+                writer.writeheader()
+                for rec in all_records:
+                    writer.writerow(rec)
+            print(f" Success! File saved: {filepath}", flush=True)
+        except Exception as e:
+            print(f"Error writing CSV: {e}")
+    else:
+        print("\n No records fetched from any device.")
+        
+    # Write Status Report with Days Offline
+    try:
+        with open(status_filepath, 'w', newline='') as csvfile:
+            fieldnames = ['DeviceIP', 'DeviceName', 'Status', 'Ping', 'LastSuccess', 'DaysOffline']
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer.writeheader()
+            for rec in status_records:
+                writer.writerow(rec)
+        print(f" Status Report saved: {status_filepath}")
+    except Exception as e:
+        print(f"Error writing Status CSV: {e}")
+
+    # Final Summary for CLI
+    online_count = sum(1 for r in status_records if r['Status'] == 'Online')
+    print(f"\n=== Device Sync Summary ===")
+    print(f"Devices: {len(DEVICES)} (Online: {online_count}, Offline: {len(DEVICES) - online_count})")
+    print(f"Total Attendance Records: {len(all_records)}")
+    print(f"===========================\n")
+
+if __name__ == "__main__":
+    export_logs_to_csv()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
